@@ -10,7 +10,7 @@
     {
       "name": "rules-guard",
       "source": "./rules-guard",
-      "description": "Blocks pushes to protected branches, plain force pushes and production kubectl/AWS calls, plus optional rules for AI attribution, PR description format, code comments, test files in commits, Slack sends, Liquibase authors, VPN and AWS SSO."
+      "description": "Blocks pushes to protected branches, plain force pushes, AI attribution and production kubectl/AWS calls, plus optional rules for code comments, test files in commits, PR text, Slack sends, Liquibase authors and a VPN check."
     },
     {
       "name": "pr-radar",

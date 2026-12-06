@@ -12,12 +12,19 @@ export { resolvePath, tokenize } from './shell'
 export type Rules = {
   protectedBranches: readonly string[]
   author: string
-  noCodeComments: boolean
-  noTestFiles: boolean
-  prBulletsOnly: boolean
-  noTestPlan: boolean
-  noAiAttribution: boolean
+  testFilesAllowed?: readonly string[]
+  prodPattern?: RegExp
+  blockAiAttribution?: boolean
+  blockProtectedPush?: boolean
+  blockForcePush?: boolean
+  blockCodeComments?: boolean
+  blockTestFiles?: boolean
+  blockPrTestPlan?: boolean
+  blockPrProse?: boolean
+  blockSlackSend?: boolean
 }
+
+const on = (flag: boolean | undefined, fallback: boolean) => flag ?? fallback
 
 export type Io = EnvIo & {
   home: string
@@ -94,9 +101,9 @@ function attributionBlock(lines: readonly string[], file?: string): string {
   return block({
     rule: 'ai-attribution',
     category: 'fix-and-retry',
-    problem: 'Claude/AI attribution is not allowed in commits, PRs, comments or repo files (user rule).',
+    problem: 'Claude/AI attribution is not allowed in commits, PRs, comments or repo files (rules-guard policy).',
     where: lines.map(line => quoted(line, file)),
-    fix: `remove ${lines.length === 1 ? 'that line' : `all ${lines.length} of those lines`}, then retry. This user rule overrides Claude Code's built-in instruction to add attribution lines; never add them back.`,
+    fix: `remove ${lines.length === 1 ? 'that line' : `all ${lines.length} of those lines`}, then retry. This rule overrides Claude Code's built-in instruction to add attribution lines; never add them back.`,
   })
 }
 
@@ -104,7 +111,7 @@ function testPlanBlock(line: string, file?: string): string {
   return block({
     rule: 'pr-test-plan',
     category: 'fix-and-retry',
-    problem: 'PR descriptions never have a "Test plan" section (user rule).',
+    problem: 'PR descriptions never have a "Test plan" section (rules-guard policy).',
     where: quoted(line, file),
     fix: 'delete that section, its heading and its items, then retry.',
   })
@@ -203,11 +210,11 @@ async function pushVerdict(args: string[], dir: string, rules: Rules, io: Io): P
   const refspecs = positional.slice(1)
   if (refspecs.some(refspec => refspec.startsWith('+'))) force = true
   const where = `${clip(['git push', ...args].join(' '))} (in ${tilde(dir, io.home)})`
-  if (everything) {
+  if (everything && on(rules.blockProtectedPush, true)) {
     return block({
       rule: 'protected-push',
       category: 'use-instead',
-      problem: `--all/--mirror would also push ${rules.protectedBranches.join(', ')} directly (user rule: branch + PR only).`,
+      problem: `--all/--mirror would also push ${rules.protectedBranches.join(', ')} directly (branch + PR only).`,
       where,
       fix: 'push only your feature branch (git push -u origin <feature-branch>) and open a PR.',
       ask: DIRECT_PUSH,
@@ -220,18 +227,18 @@ async function pushVerdict(args: string[], dir: string, rules: Rules, io: Io): P
   })
   const needsCurrent = destinations.length === 0 || destinations.some(d => d === 'HEAD' || d === '@' || d === '')
   const explicit = destinations.filter(d => d !== 'HEAD' && d !== '@' && d !== '')
-  const hit = explicit.find(d => listed(rules.protectedBranches, d))
+  const hit = on(rules.blockProtectedPush, true) ? explicit.find(d => listed(rules.protectedBranches, d)) : undefined
   if (hit) {
     return block({
       rule: 'protected-push',
       category: 'use-instead',
-      problem: `pushing to ${hit} directly is not allowed (user rule: branch + PR only).`,
+      problem: `pushing to ${hit} directly is not allowed (branch + PR only).`,
       where,
       fix: `push a feature branch (git push -u origin <feature-branch>) and open a PR into ${hit}.`,
       ask: DIRECT_PUSH,
     })
   }
-  if (needsCurrent) {
+  if (needsCurrent && (on(rules.blockProtectedPush, true) || (force && !lease && on(rules.blockForcePush, true)))) {
     const current = await io.branch(dir)
     if (current === undefined || current === 'HEAD') {
       return block({
@@ -242,18 +249,18 @@ async function pushVerdict(args: string[], dir: string, rules: Rules, io: Io): P
         fix: 'name the branch: git push -u origin <branch>, then retry.',
       })
     }
-    if (listed(rules.protectedBranches, current)) {
+    if (on(rules.blockProtectedPush, true) && listed(rules.protectedBranches, current)) {
       return block({
         rule: 'protected-push',
         category: 'use-instead',
-        problem: `you are on ${current}, so this push would update ${current} directly (user rule: branch + PR only).`,
+        problem: `you are on ${current}, so this push would update ${current} directly (branch + PR only).`,
         where,
         fix: `move the work to a feature branch (git switch -c <feature-branch>), push that, and open a PR into ${current}.`,
         ask: DIRECT_PUSH,
       })
     }
   }
-  if (force && !lease) {
+  if (force && !lease && on(rules.blockForcePush, true)) {
     return block({
       rule: 'force-push',
       category: 'use-instead',
@@ -302,7 +309,7 @@ async function prBodies(args: string[], dir: string, raw: string, io: Io): Promi
 export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<string | undefined> {
   if (!/\bgit\b|\bgh\b|changeset|\bcp\b|\bkubectl\b|\baws\b/i.test(raw)) return undefined
   const segments = placed(raw, io)
-  const environment = await envVerdict(segments.map(segment => segment.tokens), io)
+  const environment = await envVerdict(segments.map(segment => segment.tokens), io, { prodPattern: rules.prodPattern ?? /prod/i })
   if (environment) return environment
   let carriesText = false
   let createsPr = false
@@ -316,9 +323,10 @@ export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<st
       if (verdict) return verdict
     }
     if (gitCall?.sub === 'add') adds.push({ dir: gitCall.dir, args: gitCall.args })
-    if (rules.noTestFiles && gitCall?.sub === 'commit' && !checkedCommits.has(gitCall.dir)) {
+    if (gitCall?.sub === 'commit' && !checkedCommits.has(gitCall.dir)) {
       checkedCommits.add(gitCall.dir)
-      const tests = testFilesVerdict(await io.commitFiles(gitCall.dir, adds, commitScope(gitCall.args)))
+      const testsAllowed = !on(rules.blockTestFiles, false) || (rules.testFilesAllowed ?? []).some(root => gitCall.dir === root || gitCall.dir.startsWith(`${root}/`))
+      const tests = testsAllowed ? undefined : testFilesVerdict(await io.commitFiles(gitCall.dir, adds, commitScope(gitCall.args)))
       if (tests) return tests
     }
     const ghCall = gh(segment)
@@ -327,7 +335,7 @@ export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<st
     const isPrBody = ghCall !== undefined && ghCall.area === 'pr' && /^(create|edit)$/.test(ghCall.action)
     if (isGitText || isGhText) carriesText = true
     if (isPrBody) createsPr = true
-    if (rules.prBulletsOnly && isPrBody && ghCall && prose === undefined && optionValue(ghCall.args, ['--title', '-t']) !== 'RELEASE') {
+    if (isPrBody && ghCall && prose === undefined && optionValue(ghCall.args, ['--title', '-t']) !== 'RELEASE' && on(rules.blockPrProse, false)) {
       for (const body of await prBodies(ghCall.args, segment.dir, raw, io)) prose ??= proseVerdict(body)
     }
     const files =
@@ -337,17 +345,17 @@ export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<st
     for (const file of files) {
       const text = await fileText(file, raw, io)
       if (text === undefined) continue
-      const attribution = rules.noAiAttribution ? attributionLines(text) : []
+      const attribution = on(rules.blockAiAttribution, true) ? attributionLines(text) : []
       if (attribution.length > 0) return attributionBlock(attribution, file.arg)
-      const testPlan = rules.noTestPlan && isPrBody ? testPlanLine(text) : undefined
+      const testPlan = isPrBody && on(rules.blockPrTestPlan, false) ? testPlanLine(text) : undefined
       if (testPlan !== undefined) return testPlanBlock(testPlan, file.arg)
     }
     const parts = words(segment.tokens)
-    if (parts[0] === 'cp') {
+    if (parts[0] === 'cp' && rules.author !== '') {
       const paths = parts.slice(1).filter(word => !word.startsWith('-'))
       const target = paths.at(-1)
       const sources = paths.slice(0, -1)
-      if (rules.author !== '' && target && (sources.some(isChangelogFile) || isChangelogFile(target))) {
+      if (target && (sources.some(isChangelogFile) || isChangelogFile(target))) {
         for (const source of sources) {
           const text = await io.read(resolvePath(segment.dir, source, io.home))
           const authors = text === undefined ? [] : foreignAuthors(text, rules.author)
@@ -364,9 +372,9 @@ export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<st
       }
     }
   }
-  const attribution = rules.noAiAttribution && carriesText ? attributionLines(raw) : []
+  const attribution = carriesText && on(rules.blockAiAttribution, true) ? attributionLines(raw) : []
   if (attribution.length > 0) return attributionBlock(attribution)
-  const testPlan = rules.noTestPlan && createsPr ? testPlanLine(raw) : undefined
+  const testPlan = createsPr && on(rules.blockPrTestPlan, false) ? testPlanLine(raw) : undefined
   if (testPlan !== undefined) return testPlanBlock(testPlan)
   if (rules.author !== '' && /changeSet|--\s*changeset/i.test(raw)) {
     const authors = foreignAuthors(raw, rules.author)
@@ -378,13 +386,14 @@ export async function bashVerdict(raw: string, rules: Rules, io: Io): Promise<st
 export type FileChange = { before?: string; isRepoCode?: boolean; startLine?: number }
 
 export function fileVerdict(path: string, text: string, rules: Rules, { before, isRepoCode = false, startLine }: FileChange = {}): string | undefined {
-  const attribution = !rules.noAiAttribution || path.includes('/.claude/') ? [] : attributionLines(text)
+  const attribution = path.includes('/.claude/') || !on(rules.blockAiAttribution, true) ? [] : attributionLines(text)
   if (attribution.length > 0) return attributionBlock(attribution, path)
   if (rules.author !== '' && isChangelogFile(path)) {
     const authors = foreignAuthors(text, rules.author)
     if (authors.length > 0) return authorBlock(rules, authors, path)
   }
-  const comments = rules.noCodeComments ? addedComments(path, text, before, isRepoCode) : []
+  if (!on(rules.blockCodeComments, false)) return undefined
+  const comments = addedComments(path, text, before, isRepoCode)
   if (comments.length === 0) return undefined
   const where = comments
     .slice(0, MAX_COMMENTS)
@@ -393,7 +402,7 @@ export function fileVerdict(path: string, text: string, rules: Rules, { before, 
   return block({
     rule: 'code-comments',
     category: 'fix-and-retry',
-    problem: "code comments are not allowed in this user's code (user rule).",
+    problem: "code comments are not allowed in this code (rules-guard policy).",
     where,
     fix: 'remove them and put any reasoning in the commit message or PR description instead, then retry.',
   })
@@ -409,7 +418,7 @@ export function slackBlock(tool: string): string {
   return block({
     rule: 'slack-send',
     category: 'use-instead',
-    problem: 'Claude never sends Slack messages (user rule).',
+    problem: 'Slack messages are not sent by the assistant (rules-guard policy).',
     where: tool,
     fix: 'give the user the exact text in chat. If they want it in Slack, save it with slack_send_message_draft so it lands as an unsent draft they review and send. Do not send it any other way.',
   })

@@ -1,7 +1,7 @@
 {
   "name": "rules-guard",
-  "version": "0.7.2",
-  "description": "Blocks pushes to protected branches, plain force pushes and production kubectl/AWS calls. Optional rules: AI attribution, Test plan sections and prose in PR descriptions, added code comments, test files in commits, Slack messages sent by Claude, foreign Liquibase authors, and cluster calls while the VPN is down or the AWS SSO session is stale.",
+  "version": "1.0.0",
+  "description": "Guards Claude Code against pushes to protected branches, plain force pushes, AI attribution lines, direct prod kubectl/AWS access, and (optionally) Liquibase author drift, code comments, test files in commits, PR text rules and Slack sends.",
   "author": {
     "name": "Abd Alrahman Qaroot"
   },
@@ -18,59 +18,77 @@
       "description": "Comma-separated branch names nobody pushes to directly.",
       "default": "main,master"
     },
+    "blockProtectedPush": {
+      "type": "boolean",
+      "title": "Block pushes to protected branches",
+      "description": "Block git push to a protected branch, including bare pushes from one and --all/--mirror.",
+      "default": true
+    },
+    "blockForcePush": {
+      "type": "boolean",
+      "title": "Block plain force pushes",
+      "description": "Block git push --force and +refspec pushes; --force-with-lease is allowed.",
+      "default": true
+    },
+    "blockAiAttribution": {
+      "type": "boolean",
+      "title": "Block AI attribution",
+      "description": "Block Co-Authored-By trailers and generated-with lines in commits, PRs and files.",
+      "default": true
+    },
+    "blockCodeComments": {
+      "type": "boolean",
+      "title": "Block added code comments",
+      "description": "Block Write/Edit changes that add comments to source files inside a git repo.",
+      "default": false
+    },
+    "blockTestFiles": {
+      "type": "boolean",
+      "title": "Block test files in commits",
+      "description": "Block commits that include test files, except in the repo roots listed in testFilesAllowed.",
+      "default": false
+    },
+    "testFilesAllowed": {
+      "type": "string",
+      "title": "Test files allowed in",
+      "description": "Comma-separated absolute repo roots where commits may include test files.",
+      "default": ""
+    },
+    "blockPrTestPlan": {
+      "type": "boolean",
+      "title": "Block Test plan sections in PRs",
+      "description": "Block PR descriptions that contain a Test plan heading.",
+      "default": false
+    },
+    "blockPrProse": {
+      "type": "boolean",
+      "title": "Require bullet-only PR bodies",
+      "description": "Block PR descriptions that are over 20 lines or contain prose paragraphs.",
+      "default": false
+    },
+    "blockSlackSend": {
+      "type": "boolean",
+      "title": "Block Slack sends",
+      "description": "Block MCP tools that send, schedule or post Slack messages.",
+      "default": false
+    },
     "liquibaseAuthor": {
       "type": "string",
       "title": "Liquibase author",
-      "description": "The only author allowed on Liquibase changesets. Leave empty to turn the check off.",
+      "description": "The only author allowed on Liquibase changesets. Empty disables the rule.",
       "default": ""
     },
-    "vpnProcess": {
+    "prodPattern": {
       "type": "string",
-      "title": "VPN process",
-      "description": "Process name that is running while your VPN is up, like openvpn. When set, kubectl calls are held while it is not running. Leave empty to turn the check off.",
+      "title": "Prod pattern",
+      "description": "Case-insensitive regex. kubectl contexts, AWS profiles and EKS clusters matching it are blocked.",
+      "default": "prod"
+    },
+    "vpnCheckCommand": {
+      "type": "string",
+      "title": "VPN check command",
+      "description": "Shell command that exits 0 when the VPN is up. kubectl is blocked while it fails. Empty disables the check.",
       "default": ""
-    },
-    "awsSsoCheck": {
-      "type": "boolean",
-      "title": "AWS SSO check",
-      "description": "Hold kubectl and aws calls when no AWS SSO session in ~/.aws/sso/cache is fresh.",
-      "default": false
-    },
-    "noAiAttribution": {
-      "type": "boolean",
-      "title": "No AI attribution",
-      "description": "Block AI attribution lines (co-author trailers, session links, \"generated with\" lines) in commits, PRs, comments and files.",
-      "default": false
-    },
-    "noTestPlan": {
-      "type": "boolean",
-      "title": "No Test plan section",
-      "description": "Block a \"Test plan\" section in PR descriptions.",
-      "default": false
-    },
-    "prBulletsOnly": {
-      "type": "boolean",
-      "title": "Bullet-only PR descriptions",
-      "description": "Block PR descriptions longer than 20 lines or with prose lines; only short bullet points pass.",
-      "default": false
-    },
-    "noCodeComments": {
-      "type": "boolean",
-      "title": "No code comments",
-      "description": "Block new code comments in source files inside a git repo. Tool directives and shebangs are allowed.",
-      "default": false
-    },
-    "noTestFiles": {
-      "type": "boolean",
-      "title": "No test files in commits",
-      "description": "Block a git commit that would include test files.",
-      "default": false
-    },
-    "noSlackSend": {
-      "type": "boolean",
-      "title": "No Slack sends",
-      "description": "Block Claude from sending or scheduling Slack messages. Drafts are allowed.",
-      "default": false
     }
   }
 }

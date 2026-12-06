@@ -16,11 +16,7 @@ let contextCache: { value: string | undefined; at: number } | undefined
 
 const repoCache = new Map<string, boolean>()
 
-type EnvChecks = { vpnProcess: string; awsSso: boolean }
-
-let envChecks: EnvChecks = { vpnProcess: '', awsSso: false }
-
-async function hostIo($: EngineInterface): Promise<Io> {
+async function hostIo($: EngineInterface, vpnCheckCommand: string): Promise<Io> {
   const home = (await $.env.get('HOME')) ?? ''
   const cwd = await $.session.cwd()
   return {
@@ -78,9 +74,9 @@ async function hostIo($: EngineInterface): Promise<Io> {
       }
     },
     vpnUp: async () => {
-      if (envChecks.vpnProcess === '') return true
+      if (vpnCheckCommand === '') return true
       try {
-        const { exitCode } = await $.process.run(['pgrep', '-x', envChecks.vpnProcess], { timeoutMs: 3000 })
+        const { exitCode } = await $.process.run(['sh', '-c', vpnCheckCommand], { timeoutMs: 5000 })
         return exitCode === 0
       } catch {
         return true
@@ -97,28 +93,6 @@ async function hostIo($: EngineInterface): Promise<Io> {
       }
       return contextCache.value
     },
-    ssoAgeMs: async () => {
-      if (!envChecks.awsSso) return 0
-      const folder = `${home}/.aws/sso/cache`
-      const entries = await $.fs.list(folder).catch(() => [])
-      let newest: number | undefined
-      for (const entry of entries) {
-        if (entry.kind !== 'file' || !entry.name.endsWith('.json')) continue
-        const token = parseToken(await $.fs.read(`${folder}/${entry.name}`).catch(() => ''))
-        const expiresAt = token === undefined ? Number.NaN : Date.parse(token)
-        if (Number.isFinite(expiresAt) && (newest === undefined || expiresAt > newest)) newest = expiresAt
-      }
-      return newest === undefined ? undefined : (await $.clock.now()) - newest
-    },
-  }
-}
-
-function parseToken(text: string): string | undefined {
-  try {
-    const token = JSON.parse(text) as { accessToken?: unknown; expiresAt?: unknown }
-    return typeof token.accessToken === 'string' && typeof token.expiresAt === 'string' ? token.expiresAt : undefined
-  } catch {
-    return undefined
   }
 }
 
@@ -148,47 +122,65 @@ async function existing($: EngineInterface, path: string): Promise<string | unde
   }
 }
 
+const flag = (value: unknown, fallback: boolean): boolean => {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'string' && value.trim() !== '') return value.trim().toLowerCase() === 'true'
+  return fallback
+}
+
+const list = (value: unknown, fallback: string): string[] =>
+  String(value ?? fallback)
+    .split(',')
+    .map(name => name.trim())
+    .filter(name => name.length > 0)
+
+function prodRegex(value: unknown): RegExp {
+  const text = String(value ?? '').trim() || 'prod'
+  try {
+    return new RegExp(text, 'i')
+  } catch {
+    return /prod/i
+  }
+}
+
 export const register: Register = (on, options) => {
   const rules: Rules = {
-    protectedBranches: String(options.protectedBranches ?? 'main,master')
-      .split(',')
-      .map(name => name.trim())
-      .filter(name => name.length > 0),
+    protectedBranches: list(options.protectedBranches, 'main,master'),
     author: String(options.liquibaseAuthor ?? '').trim(),
-    noCodeComments: options.noCodeComments === true,
-    noTestFiles: options.noTestFiles === true,
-    prBulletsOnly: options.prBulletsOnly === true,
-    noTestPlan: options.noTestPlan === true,
-    noAiAttribution: options.noAiAttribution === true,
+    testFilesAllowed: list(options.testFilesAllowed, '').map(path => path.replace(/\/+$/, '')),
+    prodPattern: prodRegex(options.prodPattern),
+    blockAiAttribution: flag(options.blockAiAttribution, true),
+    blockProtectedPush: flag(options.blockProtectedPush, true),
+    blockForcePush: flag(options.blockForcePush, true),
+    blockCodeComments: flag(options.blockCodeComments, false),
+    blockTestFiles: flag(options.blockTestFiles, false),
+    blockPrTestPlan: flag(options.blockPrTestPlan, false),
+    blockPrProse: flag(options.blockPrProse, false),
+    blockSlackSend: flag(options.blockSlackSend, false),
   }
-  const noSlackSend = options.noSlackSend === true
-  envChecks = {
-    vpnProcess: String(options.vpnProcess ?? '').trim(),
-    awsSso: options.awsSsoCheck === true,
-  }
+  const vpnCheckCommand = String(options.vpnCheckCommand ?? '').trim()
+  const slackDenied = (tool: string) => rules.blockSlackSend === true && isSlackSend(tool)
 
-  if (noSlackSend) {
-    on('tool.call', ($, e, next) => (isSlackSend(String(e.tool)) ? { deny: slackBlock(String(e.tool)) } : next(e))).catch(($, e, next) =>
-      next.called ? next(e) : isSlackSend(String(e.tool)) ? { deny: slackBlock(String(e.tool)) } : next(e),
-    )
-  }
+  on('tool.call', ($, e, next) => (slackDenied(String(e.tool)) ? { deny: slackBlock(String(e.tool)) } : next(e))).catch(($, e, next) =>
+    next.called ? next(e) : slackDenied(String(e.tool)) ? { deny: slackBlock(String(e.tool)) } : next(e),
+  )
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const verdict = await bashVerdict(e.command, rules, await hostIo($))
+    const verdict = await bashVerdict(e.command, rules, await hostIo($, vpnCheckCommand))
     return verdict ? { deny: verdict } : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : looksRisky(e.command) ? { deny: heldBlock(e.command) } : next(e)))
 
   on('tool.call', { tool: 'Write' }, async ($, e, next) => {
     const before = await existing($, e.file_path)
-    const verdict = fileVerdict(e.file_path, e.content, rules, { before, isRepoCode: rules.noCodeComments && (await insideRepo($, e.file_path)), startLine: 1 })
+    const verdict = fileVerdict(e.file_path, e.content, rules, { before, isRepoCode: await insideRepo($, e.file_path), startLine: 1 })
     return verdict ? { deny: verdict } : next(e)
-  }).catch(($, e, next) => (next.called ? next(e) : rules.author !== '' && isChangelogFile(e.file_path) ? { deny: heldBlock(e.file_path) } : next(e)))
+  }).catch(($, e, next) => (next.called ? next(e) : isChangelogFile(e.file_path) ? { deny: heldBlock(e.file_path) } : next(e)))
 
   on('tool.call', { tool: 'Edit' }, async ($, e, next) => {
     const current = await existing($, e.file_path)
     const at = current === undefined ? -1 : current.indexOf(e.old_string)
     const startLine = current === undefined || at < 0 ? undefined : current.slice(0, at).split('\n').length
-    const verdict = fileVerdict(e.file_path, e.new_string, rules, { before: e.old_string, isRepoCode: rules.noCodeComments && (await insideRepo($, e.file_path)), startLine })
+    const verdict = fileVerdict(e.file_path, e.new_string, rules, { before: e.old_string, isRepoCode: await insideRepo($, e.file_path), startLine })
     return verdict ? { deny: verdict } : next(e)
-  }).catch(($, e, next) => (next.called ? next(e) : rules.author !== '' && isChangelogFile(e.file_path) ? { deny: heldBlock(e.file_path) } : next(e)))
+  }).catch(($, e, next) => (next.called ? next(e) : isChangelogFile(e.file_path) ? { deny: heldBlock(e.file_path) } : next(e)))
 }
