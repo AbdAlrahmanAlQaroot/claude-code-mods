@@ -4,12 +4,9 @@ import { optionValue, program, words } from './shell'
 export type EnvIo = {
   vpnUp: () => Promise<boolean>
   kubeContext: () => Promise<string | undefined>
-  ssoAgeMs: () => Promise<number | undefined>
 }
 
-const PROD = /prod/i
-
-const SSO_STALE_MS = 8 * 3_600_000
+export type EnvRules = { prodPattern: RegExp }
 
 const KUBECTL_VALUE_FLAGS = new Set([
   '--context', '--cluster', '--kubeconfig', '--namespace', '-n', '--user', '-s', '--server', '-o', '--output',
@@ -29,10 +26,10 @@ function prodBlock(command: string, why: string): string {
   return block({
     rule: 'prod-access',
     category: 'use-instead',
-    problem: `this would reach production (${why}); direct kubectl/AWS access to production is blocked.`,
+    problem: `this would reach production (${why}); direct kubectl/AWS access to prod is not allowed.`,
     where: clip(command),
-    fix: 'for production logs, use your read-only logs tool instead. Do not retry another way.',
-    ask: 'for anything the logs tool cannot show.',
+    fix: 'use read-only dashboards or logs instead. Do not retry another way.',
+    ask: 'for anything those cannot show.',
   })
 }
 
@@ -40,9 +37,9 @@ function vpnBlock(command: string): string {
   return block({
     rule: 'vpn-down',
     category: 'env-setup',
-    problem: 'the VPN is down, so the cluster is unreachable.',
+    problem: 'the VPN check failed, so the cluster is unreachable.',
     where: clip(command),
-    fix: 'do not start the VPN yourself (it needs sudo); retry once the user says it is up.',
+    fix: 'do not start the VPN yourself; retry once the user says it is up.',
     ask: 'to connect the VPN in their own terminal.',
   })
 }
@@ -65,20 +62,8 @@ function assigned(tokens: readonly string[], name: string): string | undefined {
   return found === undefined ? undefined : found.slice(prefix.length)
 }
 
-async function ssoVerdict(command: string, io: EnvIo): Promise<string | undefined> {
-  const age = await io.ssoAgeMs()
-  if (age !== undefined && age <= SSO_STALE_MS) return undefined
-  return block({
-    rule: 'aws-sso',
-    category: 'env-setup',
-    problem: age === undefined ? 'no AWS SSO session found.' : `the AWS SSO session looks expired (last refreshed ${Math.round(age / 3_600_000)}h ago).`,
-    where: clip(command),
-    fix: 'retry once the user has logged in.',
-    ask: 'to run `! aws sso login`.',
-  })
-}
-
-export async function envVerdict(segments: readonly string[][], io: EnvIo): Promise<string | undefined> {
+export async function envVerdict(segments: readonly string[][], io: EnvIo, env: EnvRules): Promise<string | undefined> {
+  const PROD = env.prodPattern
   let exportedProfile: string | undefined
   for (const tokens of segments) {
     if (tokens[0] === 'export') {
@@ -101,8 +86,6 @@ export async function envVerdict(segments: readonly string[][], io: EnvIo): Prom
         if (current !== undefined && PROD.test(current)) return prodBlock(command, `current kube context ${current}`)
       }
       if (!(await io.vpnUp())) return vpnBlock(command)
-      const sso = await ssoVerdict(command, io)
-      if (sso) return sso
       continue
     }
     const service = subcommand(args, AWS_VALUE_FLAGS) ?? 'help'
@@ -111,9 +94,7 @@ export async function envVerdict(segments: readonly string[][], io: EnvIo): Prom
     if (named !== undefined && PROD.test(named)) return prodBlock(command, `AWS profile ${named}`)
     const cluster = service === 'eks' ? optionValue(args, ['--name', '--cluster-name']) : undefined
     if (cluster !== undefined && PROD.test(cluster)) return prodBlock(command, `cluster ${cluster}`)
-    if (args.some(arg => /arn:aws:eks:[^\s]*:cluster\/[^\s]*prod/i.test(arg))) return prodBlock(command, 'a prod EKS cluster')
-    const sso = await ssoVerdict(command, io)
-    if (sso) return sso
+    if (args.some(arg => /^arn:aws:eks:/.test(arg) && PROD.test(arg))) return prodBlock(command, 'a prod EKS cluster')
   }
   return undefined
 }

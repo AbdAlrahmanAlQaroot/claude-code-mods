@@ -16,6 +16,8 @@ const COMMIT_VALUE = new Set([
 
 const MAX_LISTED = 10
 
+const TESTS_ALLOWED_ROOT = /\/projects\/jawata-trial\/jawata-[^/]+$|\/(order-care-agent-service|support-agent-service)(-[^/]+)?$/
+
 export function isTestPath(path: string): boolean {
   return TEST_DIR.test(path) || (TEST_NAME.test(path) && !/(^|\/)src\/main\//.test(path))
 }
@@ -52,7 +54,7 @@ export function commitScope(args: readonly string[]): CommitScope {
 
 export function testFilesVerdict(files: CommitFiles | undefined): string | undefined {
   const tests = (files?.paths ?? []).filter(isTestPath)
-  if (files === undefined || tests.length === 0) return undefined
+  if (files === undefined || tests.length === 0 || TESTS_ALLOWED_ROOT.test(files.root)) return undefined
   const where = tests.slice(0, MAX_LISTED)
   if (tests.length > MAX_LISTED) where.push(`and ${tests.length - MAX_LISTED} more`)
   return block({
